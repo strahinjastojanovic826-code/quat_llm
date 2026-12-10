@@ -1,9 +1,4 @@
-// SAFETY: All `extern "C"` FFI entry points (`bit2_linear_*`, `quat_transformer_*`) expect
-// valid/aligned pointers and matching slice lengths from the caller, validate null pointers
-// before dereferencing or constructing slices, and pair `Box::into_raw` allocations with a
-// single `Box::from_raw` free on non-null pointers without double-free or overlapping mutable aliases.
-
-use crate::model::Bit2Linear;
+use crate::quant::model::Bit2Linear;
 use std::slice;
 
 #[repr(C)]
@@ -16,6 +11,9 @@ pub enum QuatStatus {
 }
 
 #[unsafe(no_mangle)]
+// SAFETY:
+// `Box::into_raw` leaks a valid `Box<Bit2Linear>` allocation on the heap; the caller
+// owns the returned pointer and must eventually pass it back to `bit2_linear_free`.
 pub unsafe extern "C" fn bit2_linear_create(
     in_features: usize,
     out_features: usize,
@@ -24,6 +22,10 @@ pub unsafe extern "C" fn bit2_linear_create(
 }
 
 #[unsafe(no_mangle)]
+// SAFETY:
+// `ptr` is checked for null; if non-null, caller guarantees it was returned by
+// `bit2_linear_create`, is properly aligned, has not already been freed, and is not
+// aliased or used after `Box::from_raw` drops the allocation.
 pub unsafe extern "C" fn bit2_linear_free(ptr: *mut Bit2Linear) { unsafe {
     if !ptr.is_null() {
         let _ = Box::from_raw(ptr);
@@ -31,6 +33,11 @@ pub unsafe extern "C" fn bit2_linear_free(ptr: *mut Bit2Linear) { unsafe {
 }}
 
 #[unsafe(no_mangle)]
+// SAFETY:
+// Null checks guard `ptr`, `input_ptr`, and `output_ptr`. Caller guarantees `ptr` is
+// valid and aligned for `Bit2Linear`, `input_ptr` is valid for reads of `input_len` `f32`
+// elements, `output_ptr` is valid for writes of `output_len` `f32` elements, and the
+// input and output memory regions do not alias each other or `ptr` during the call.
 pub unsafe extern "C" fn bit2_linear_forward(
     ptr: *const Bit2Linear,
     input_ptr: *const f32,
@@ -56,14 +63,16 @@ pub unsafe extern "C" fn bit2_linear_forward(
     }
 }}
 
-#[unsafe(no_mangle)]
+// SAFETY:
+// `Box::into_raw` returns a heap-allocated `Bit2Transformer` pointer owned by the
+// caller, who must free it once via `quat_transformer_free` when no longer needed.
 pub unsafe extern "C" fn quat_transformer_create(
     vocab_size: usize,
     hidden_dim: usize,
     num_layers: usize,
     num_heads: usize,
-) -> *mut crate::transformer::Bit2Transformer {
-    let model = crate::transformer::Bit2Transformer::new(
+) -> *mut crate::network::transformer::Bit2Transformer {
+    let model = crate::network::transformer::Bit2Transformer::new(
         vocab_size,
         hidden_dim,
         num_layers,
@@ -72,8 +81,12 @@ pub unsafe extern "C" fn quat_transformer_create(
     Box::into_raw(Box::new(model))
 }
 
+// SAFETY:
+// If `ptr` is non-null, caller guarantees it came from `quat_transformer_create`,
+// points to an initialized `Bit2Transformer`, is not currently borrowed/aliased,
+// and will not be dereferenced after `Box::from_raw` frees it.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn quat_transformer_free(ptr: *mut crate::transformer::Bit2Transformer) {
+pub unsafe extern "C" fn quat_transformer_free(ptr: *mut crate::network::transformer::Bit2Transformer) {
     if !ptr.is_null() {
         // SAFETY: `ptr` was allocated via `Box::into_raw(Box::new(...))` in `quat_transformer_create`
         // and is freed once here.
@@ -85,7 +98,7 @@ pub unsafe extern "C" fn quat_transformer_free(ptr: *mut crate::transformer::Bit
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quat_transformer_generate(
-    model_ptr: *mut crate::transformer::Bit2Transformer,
+    model_ptr: *mut crate::network::transformer::Bit2Transformer,
     prompt_ptr: *const usize,
     prompt_len: usize,
     max_new_tokens: usize,
@@ -102,7 +115,7 @@ pub unsafe extern "C" fn quat_transformer_generate(
             return QuatStatus::ErrNullPointer;
         };
         let prompt = slice::from_raw_parts(prompt_ptr, prompt_len);
-        let mut caches = vec![crate::attention::KVCache::new(); model.layers.len()];
+        let mut caches = vec![crate::network::kv_cache::KVCache::new(); model.layers.len()];
         let tokens = match model.generate(prompt, max_new_tokens, &mut caches) {
             Ok(t) => t,
             Err(_) => return QuatStatus::ErrUnknown,

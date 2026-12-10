@@ -1,10 +1,10 @@
-use crate::error::{QuatError, Result};
+use crate::core::error::{QuatError, Result};
 
 #[derive(Debug, Clone)]
 pub struct Embedding {
     pub vocab_size: usize,
     pub hidden_dim: usize,
-    pub weights: Vec<f32>, // Spljoštena matrica dimenzija (vocab_size * hidden_dim)[cite: 7]
+    pub weights: Vec<f32>, // Spljoštena matrica dimenzija (vocab_size * hidden_dim)
 }
 
 impl Embedding {
@@ -12,11 +12,11 @@ impl Embedding {
         Embedding {
             vocab_size,
             hidden_dim,
-            weights: vec![0.1f32; vocab_size * hidden_dim], // Podrazumevana inicijalizacija[cite: 7]
+            weights: vec![0.1f32; vocab_size * hidden_dim], // Podrazumevana inicijalizacija
         }
     }
 
-    /// Čitanje embedding vektora za dati token ID uz proveru granica[cite: 7]
+    /// Čitanje embedding vektora za dati token ID uz proveru granica
     pub fn forward(&self, token_id: usize, output: &mut [f32]) -> Result<()> {
         if token_id >= self.vocab_size {
             return Err(QuatError::DimensionMismatch {
@@ -39,7 +39,7 @@ impl Embedding {
         Ok(())
     }
 
-    /// Postavljanje težina za specifičan token ID (korisno pri učitavanju modela)[cite: 7]
+    /// Postavljanje težina za specifičan token ID (korisno pri učitavanju modela)
     pub fn set_embedding(&mut self, token_id: usize, values: &[f32]) -> Result<()> {
         if token_id >= self.vocab_size {
             return Err(QuatError::DimensionMismatch {

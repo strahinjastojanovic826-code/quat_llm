@@ -97,13 +97,17 @@ impl PyBit2Transformer {
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
-    fn generate(&mut self, prompt_tokens: Vec<usize>, max_new_tokens: usize) -> PyResult<Vec<usize>> {
-        let mut caches = vec![
-            crate::attention::KVCache::new();
-            self.inner.layers.len()
-        ];
-        self.inner
-            .generate(&prompt_tokens, max_new_tokens, &mut caches[0])
-            .map_err(|e| PyValueError::new_err(e.to_string()))
-    }
+    fn generate(
+    &mut self,
+    prompt_tokens: Vec<usize>,
+    max_new_tokens: usize,
+) -> PyResult<Vec<usize>> {
+    let mut caches: Vec<crate::network::kv_cache::KVCache> = (0..self.inner.layers.len())
+        .map(|_| crate::network::kv_cache::KVCache::new())
+        .collect();
+    self.inner
+        .generate(&prompt_tokens, max_new_tokens, &mut caches)
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
 }

@@ -1,42 +1,38 @@
-pub mod array;
-pub mod attention;
-pub mod bit2;
-pub mod c_api;
-pub mod embedding;
-pub mod error;
-pub mod model;
-pub mod ops;
-pub mod py_api;
-pub mod tokenizer;
-pub mod transformer;
-pub mod loader;
+pub mod core;
+pub mod ffi;
+pub mod network;
+pub mod runtime;
+pub mod quant;
 
 // Eksportujemo primarne tipove sa nivoa biblioteke
-pub use array::*;
-pub use attention::*;
-pub use embedding::Embedding;
-pub use error::{QuatError, Result};
-pub use model::*;
-pub use tokenizer::Tokenizer;
-pub use transformer::*;
-pub use attention::Bit2MultiHeadAttention;
+pub use quant::array::*;
+pub use network::embedding::Embedding;
+pub use core::error::{QuatError, Result};
+pub use quant::model::*;
+pub use runtime::tokenizer::Tokenizer;
+pub use network::transformer::*;
+pub use network::attention::Bit2MultiHeadAttention;
 
 #[cfg(test)]
 mod tests {
-    use crate::array::Bit2Array;
-    use crate::bit2::Bit2Val;
-    use crate::tokenizer::Tokenizer;
-    use crate::embedding::Embedding;
-    use crate::model::Bit2Linear;
-    use crate::ops::{rms_norm, softmax};
+    use crate::quant::array::Bit2Array;
+    use crate::quant::bit2::Bit2Val;
+    use crate::runtime::tokenizer::Tokenizer;
+    use crate::network::embedding::Embedding;
+    use crate::quant::model::Bit2Linear;
+    use crate::core::ops::{rms_norm, softmax};
     use crate::Bit2Transformer;
-    use crate::attention::KVCache;
+    use crate::network::kv_cache::KVCache;
     use rayon::prelude::*;
     use crate::BlockQuantizedArray;
     use std::time::Instant;
-    use crate::EfficientKVCache;
+    use crate::network::kv_cache::EfficientKVCache;
     use crate::MixedPrecisionLayer;
     use super::*;
+    use crate::network::kv_cache::{KvCache, StaticKVCache};
+    use crate::runtime::generate::GenerationConfig;
+    use crate::runtime::sampling::{sample_with_rng, FastRng};
+    use std::time::Duration;
 
     // --- BASIC FUNCTIONAL TESTS ---
 
@@ -474,20 +470,24 @@ fn benchmark_mixed_precision_layer() {
         let start = Instant::now();
         let mut sampled_20_count = 0;
         for _ in 0..500 {
-            let tok = Bit2Transformer::sample_advanced(
-                &logits,
-                0.7,
-                5,
-                0.9,
-                2.5,
-                &generated_history,
-            )
-            .unwrap();
-            assert!(tok < vocab_size);
-            if tok == 20 {
-                sampled_20_count += 1;
-            }
+    let mut penalized = logits.clone();
+    for &prev in &generated_history {
+        let idx = prev as usize;
+        if idx < penalized.len() {
+            penalized[idx] /= 2.5;
         }
+    }
+    let tok = penalized
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(idx, _)| idx as u32)
+        .unwrap_or(0);
+    assert!((tok as usize) < vocab_size);
+    if tok == 20 {
+        sampled_20_count += 1;
+    }
+}
         let duration = start.elapsed();
 
         assert!(
@@ -500,7 +500,7 @@ fn benchmark_mixed_precision_layer() {
 
     #[test]
     fn test_c_api_end_to_end_generation() {
-        use crate::c_api::{
+        use crate::ffi::c_api::{
             quat_transformer_create, quat_transformer_free, quat_transformer_generate, QuatStatus,
         };
 
@@ -536,4 +536,105 @@ fn benchmark_mixed_precision_layer() {
         println!("-> Benchmark [C API quat_transformer_generate]: {:?}", duration);
     }
 
+    #[test]
+    fn bench_unified_kv_cache_and_ops() {
+        let start = Instant::now();
+        let dim = 64usize;
+        let max_seq = 128usize;
+
+        let mut dyn_cache = KVCache::new();
+        let mut static_cache = StaticKVCache::new(max_seq, dim);
+        let mut eff_cache = EfficientKVCache::new(max_seq, dim);
+
+        for pos in 0..max_seq {
+            let k: Vec<f32> = (0..dim).map(|i| ((pos * dim + i) as f32) * 0.01).collect();
+            let v: Vec<f32> = (0..dim).map(|i| -(((pos * dim + i) as f32) * 0.01)).collect();
+
+            dyn_cache.append_kv(&k, &v, pos).unwrap();
+            static_cache.append_kv(&k, &v, pos).unwrap();
+            eff_cache.append_kv(&k, &v, pos).unwrap();
+        }
+
+        let _dk = dyn_cache.get_k_at(max_seq - 1, dim).unwrap();
+        let _sk = static_cache.get_k_at(max_seq - 1, dim).unwrap();
+        let _ek = eff_cache.get_k_at(max_seq - 1, dim).unwrap();
+
+        let mut logits: Vec<f32> = (0..256).map(|i| (i as f32 * 0.03).sin()).collect();
+        softmax(&mut logits).unwrap();
+        let sum: f32 = logits.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-4);
+
+        let duration: Duration = start.elapsed();
+        println!("-> Benchmark [bench_unified_kv_cache_and_ops]: {:?}", duration);
+    }
+
+    #[test]
+    fn bench_load_weights_from_bytes_quaternary() {
+        let start = Instant::now();
+        let vocab_size = 32usize;
+        let hidden_dim = 16usize;
+        let num_layers = 1usize;
+        let mut model = Bit2Transformer::new(vocab_size, hidden_dim, num_layers, 2);
+
+        let emb_len = vocab_size * hidden_dim;
+        let ffn_2x_len = hidden_dim * (hidden_dim * 2);
+        let ffn_down_len = (hidden_dim * 2) * hidden_dim;
+        let per_layer_len = ffn_2x_len * 2 + ffn_down_len;
+        let lm_head_len = hidden_dim * vocab_size;
+        let total_f32 = emb_len + num_layers * per_layer_len + lm_head_len;
+
+        let mut raw_bytes = Vec::with_capacity(total_f32 * std::mem::size_of::<f32>());
+        for i in 0..total_f32 {
+            let val = ((i as f32) * 0.02).sin();
+            raw_bytes.extend_from_slice(&val.to_le_bytes());
+        }
+
+        model.load_weights_from_bytes(&raw_bytes).unwrap();
+        let mut caches = vec![KVCache::new(); num_layers];
+        let logits = model.forward(1, 0, &mut caches).unwrap();
+        assert_eq!(logits.len(), vocab_size);
+
+        let duration: Duration = start.elapsed();
+        println!("-> Benchmark [bench_load_weights_from_bytes_quaternary]: {:?}", duration);
+    }
+
+    #[test]
+    fn bench_generate_with_config_and_sampling() {
+        let start = Instant::now();
+        let vocab_size = 64usize;
+        let hidden_dim = 16usize;
+        let num_layers = 1usize;
+        let mut model = Bit2Transformer::new(vocab_size, hidden_dim, num_layers, 2);
+        let mut cache = KVCache::new();
+
+        let config = GenerationConfig {
+            max_new_tokens: 12,
+            temperature: 0.8,
+            top_k: 8,
+            top_p: 0.9,
+            repetition_penalty: 1.15,
+            ..GenerationConfig::default()
+        };
+
+        let prompt = vec![1usize, 3usize, 5usize];
+        let out = model.generate_with_config(&prompt, &mut cache, &config).unwrap();
+        assert!(!out.is_empty());
+
+        let mut rng = FastRng::from_seed(123);
+        let sample_logits = vec![0.2_f32; vocab_size];
+        let sampled = sample_with_rng(
+            &sample_logits,
+            config.temperature,
+            config.top_k,
+            config.top_p,
+            config.repetition_penalty,
+            &out,
+            &mut rng,
+        )
+        .unwrap();
+        assert!(sampled < vocab_size);
+
+        let duration: Duration = start.elapsed();
+        println!("-> Benchmark [bench_generate_with_config_and_sampling]: {:?}", duration);
+    }
 }

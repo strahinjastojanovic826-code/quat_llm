@@ -1,8 +1,8 @@
-use crate::array::Bit2Array;
-use crate::bit2::Bit2Val;
-use crate::error::{QuatError, Result};
+use crate::quant::array::Bit2Array;
+use crate::quant::bit2::Bit2Val;
+use crate::core::error::{QuatError, Result};
 use rayon::prelude::*;
-use crate::array::{BlockQuantizedArray, QuantizedActivations};
+use crate::quant::array::{BlockQuantizedArray, QuantizedActivations};
 
 #[derive(Debug, Clone)]
 pub struct Bit2Linear {
@@ -31,6 +31,12 @@ impl Bit2Linear {
             return Err(QuatError::DimensionMismatch {
                 expected: self.out_features,
                 got: row,
+            });
+        }
+        if col >= self.in_features {
+            return Err(QuatError::DimensionMismatch {
+                expected: self.in_features,
+                got: col,
             });
         }
         self.weights[row].set(col, val)
@@ -109,16 +115,30 @@ impl Bit2Linear {
     }
 
     pub fn forward_blocked(&self, input: &[f32], output: &mut [f32]) -> Result<()> {
-        if input.len() != self.in_features || output.len() != self.out_features {
+        if input.len() != self.in_features {
             return Err(QuatError::DimensionMismatch {
                 expected: self.in_features,
                 got: input.len(),
             });
         }
+        if output.len() != self.out_features {
+            return Err(QuatError::DimensionMismatch {
+                expected: self.out_features,
+                got: output.len(),
+            });
+        }
+
         let blocks = self
             .block_weights
             .as_ref()
             .ok_or(QuatError::InvalidPointer)?;
+
+        if blocks.len() != self.out_features {
+            return Err(QuatError::DimensionMismatch {
+                expected: self.out_features,
+                got: blocks.len(),
+            });
+        }
 
         output
             .par_iter_mut()
@@ -136,16 +156,30 @@ impl Bit2Linear {
         q_act: &QuantizedActivations,
         output: &mut [f32],
     ) -> Result<()> {
-        if q_act.len != self.in_features || output.len() != self.out_features {
+        if q_act.len != self.in_features {
             return Err(QuatError::DimensionMismatch {
                 expected: self.in_features,
                 got: q_act.len,
             });
         }
+        if output.len() != self.out_features {
+            return Err(QuatError::DimensionMismatch {
+                expected: self.out_features,
+                got: output.len(),
+            });
+        }
+
         let blocks = self
             .block_weights
             .as_ref()
             .ok_or(QuatError::InvalidPointer)?;
+
+        if blocks.len() != self.out_features {
+            return Err(QuatError::DimensionMismatch {
+                expected: self.out_features,
+                got: blocks.len(),
+            });
+        }
 
         output
             .par_iter_mut()
@@ -195,6 +229,51 @@ impl MixedPrecisionLayer {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
+fn dot_f32_neon(&self, input: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+
+    // SAFETY: Caller guarantees `self.len() == input.len()` and `target_arch == "aarch64"`.
+    // Each chunk reads 8 contiguous elements within `0..chunks * 8 <= self.len()` and `self.data.len()`.
+    unsafe {
+        let mut sum_vec = vdupq_n_f32(0.0);
+        let chunks = self.len() / 8;
+        let base_len = chunks * 8;
+
+        for i in 0..chunks {
+            let base_idx = i * 8;
+            let mut unpacked = [0.0f32; 8];
+
+            for j in 0..8 {
+                let idx = base_idx + j;
+                let byte_idx = idx / 4;
+                let bit_shift = (idx % 4) * 2;
+                let b_val = (self.data[byte_idx] >> bit_shift) & 0b11;
+                unpacked[j] = Bit2Val::from_u8(b_val).to_f32();
+            }
+
+            let w_reg1 = vld1q_f32(unpacked.as_ptr());
+            let w_reg2 = vld1q_f32(unpacked.as_ptr().add(4));
+            let i_reg1 = vld1q_f32(input.as_ptr().add(base_idx));
+            let i_reg2 = vld1q_f32(input.as_ptr().add(base_idx + 4));
+
+            sum_vec = vfmaq_f32(sum_vec, w_reg1, i_reg1);
+            sum_vec = vfmaq_f32(sum_vec, w_reg2, i_reg2);
+        }
+
+        let mut total_sum = vaddvq_f32(sum_vec);
+        for idx in base_len..self.len() {
+            let byte_idx = idx / 4;
+            let bit_shift = (idx % 4) * 2;
+            let b_val = (self.data[byte_idx] >> bit_shift) & 0b11;
+            let weight = Bit2Val::from_u8(b_val).to_f32();
+            total_sum += weight * input[idx];
+        }
+
+        total_sum * self.scale
+    }
+}
+
     pub fn forward(&self, input: &[f32], output: &mut [f32]) -> Result<()> {
         match &self.weight_type {
             LayerWeightType::Bit2(layer) => {
@@ -205,36 +284,44 @@ impl MixedPrecisionLayer {
 }
 
 LayerWeightType::Block2(rows) => {
-                if rows.is_empty() || output.len() != rows.len() {
-                    return Err(QuatError::DimensionMismatch {
-                        expected: rows.len(),
-                        got: output.len(),
-                    });
-                }
-                if self.quantize_activations {
-                    let q_act = QuantizedActivations::from_f32_slice(
-                        input,
-                        self.act_block_size,
-                        self.act_clip_ratio,
-                    );
-                    output
-                        .par_iter_mut()
-                        .enumerate()
-                        .try_for_each(|(i, out_val)| {
-                            *out_val = rows[i].dot_quantized_activations(&q_act)?;
-                            Ok::<(), QuatError>(())
-                        })?;
-                } else {
-                    output
-                        .par_iter_mut()
-                        .enumerate()
-                        .try_for_each(|(i, out_val)| {
-                            *out_val = rows[i].dot(input)?;
-                            Ok::<(), QuatError>(())
-                        })?;
-                }
-                Ok(())
-            }
+    let expected_in = rows.first().map(|r| r.len).unwrap_or(0);
+    if input.len() != expected_in {
+        return Err(QuatError::DimensionMismatch {
+            expected: expected_in,
+            got: input.len(),
+        });
+    }
+    if output.len() != rows.len() {
+        return Err(QuatError::DimensionMismatch {
+            expected: rows.len(),
+            got: output.len(),
+        });
+    }
+
+    if self.quantize_activations {
+        let q_act = QuantizedActivations::from_f32_slice(
+            input,
+            self.act_block_size,
+            self.act_clip_ratio,
+        );
+        output
+            .par_iter_mut()
+            .enumerate()
+            .try_for_each(|(i, out_val)| {
+                *out_val = rows[i].dot_quantized_activations(&q_act)?;
+                Ok::<(), QuatError>(())
+            })?;
+    } else {
+        output
+            .par_iter_mut()
+            .enumerate()
+            .try_for_each(|(i, out_val)| {
+                *out_val = rows[i].dot(input)?;
+                Ok::<(), QuatError>(())
+            })?;
+    }
+    Ok(())
+}
 
             LayerWeightType::F32Direct { weights, in_features, out_features } => {
                 // Standardno množenje matrica za f32 preciznost (kritični slojevi)

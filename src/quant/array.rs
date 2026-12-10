@@ -1,5 +1,5 @@
-use crate::bit2::Bit2Val;
-use crate::error::{QuatError, Result};
+use crate::quant::bit2::Bit2Val;
+use crate::core::error::{QuatError, Result};
 use rayon::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -135,6 +135,11 @@ pub fn dot_f32_neon(&self, input: &[f32]) -> Result<f32> {
     }
 
     #[cfg(target_arch = "aarch64")]
+    // SAFETY:
+    // Caller guarantees `self.len == input.len()`. `chunks * 8 <= self.len`, so `idx = i * 8 + j`
+    // (for `i` in `0..chunks`, `j` in `0..8`) is in bounds for `self.data` (`idx / 4`) and `input[idx]`.
+    // NEON intrinsics (`vdupq_n_f32`, `vaddvq_f32`) are valid under `#[cfg(target_arch = "aarch64")]`
+    // and do not dereference raw pointers or break aliasing/lifetimes.
     unsafe fn dot_f32_neon(&self, input: &[f32]) -> f32 {
         use std::arch::aarch64::*;
         // SAFETY: Caller guarantees `self.len == input.len()`. `unpacked` and `input`
@@ -177,49 +182,6 @@ pub fn dot_f32_neon(&self, input: &[f32]) -> Result<f32> {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2")]
-    unsafe fn dot_f32_avx2(&self, input: &[f32]) -> f32 {
-        use std::arch::x86_64::*;
-        // SAFETY: Caller only invokes this after verifying `is_x86_feature_detected!("avx2")`
-        // and `self.len == input.len()`. Every `i in 0..chunks` reads 8 contiguous f32s.
-        unsafe {
-            let mut unpacked = [0.0_f32; 8];
-            let mut sum_vec = _mm256_setzero_ps();
-            let chunks = self.len / 8;
-
-            for i in 0..chunks {
-                let base_idx = i * 8;
-                for j in 0..8 {
-                    let idx = base_idx + j;
-                    let byte_idx = idx / 4;
-                    let bit_shift = (idx % 4) * 2;
-                    let b_val = (self.data[byte_idx] >> bit_shift) & 0b11;
-                    unpacked[j] = Bit2Val::from_u8(b_val).to_f32();
-                }
-
-                let w_reg = _mm256_loadu_ps(unpacked.as_ptr());
-                let i_reg = _mm256_loadu_ps(input.as_ptr().add(base_idx));
-                let prod = _mm256_mul_ps(w_reg, i_reg);
-                sum_vec = _mm256_add_ps(sum_vec, prod);
-            }
-
-            let mut temp = [0.0_f32; 8];
-            _mm256_storeu_ps(temp.as_mut_ptr(), sum_vec);
-            let mut total_sum: f32 = temp.iter().sum();
-
-            for idx in (chunks * 8)..self.len {
-                let byte_idx = idx / 4;
-                let bit_shift = (idx % 4) * 2;
-                let b_val = (self.data[byte_idx] >> bit_shift) & 0b11;
-                let weight = Bit2Val::from_u8(b_val).to_f32();
-                total_sum += weight * input[idx];
-            }
-
-            total_sum * self.scale
-        }
-    }
-
     pub fn dot_f32(&self, input: &[f32]) -> Result<f32> {
         if self.len != input.len() {
             return Err(QuatError::DimensionMismatch {
@@ -244,6 +206,97 @@ pub fn dot_f32_neon(&self, input: &[f32]) -> Result<f32> {
 
         self.dot_f32_scalar(input)
     }
+
+    #[cfg(target_arch = "aarch64")]
+fn dot_f32_neon(&self, input: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+
+    // SAFETY: Caller guarantees `self.len() == input.len()` and `target_arch == "aarch64"`.
+    // Each chunk reads 8 contiguous elements within `0..chunks * 8 <= self.len()` and `self.data.len()`.
+    unsafe {
+        let mut sum_vec = vdupq_n_f32(0.0);
+        let chunks = self.len() / 8;
+        let base_len = chunks * 8;
+
+        for i in 0..chunks {
+            let base_idx = i * 8;
+            let mut unpacked = [0.0f32; 8];
+
+            for j in 0..8 {
+                let idx = base_idx + j;
+                let byte_idx = idx / 4;
+                let bit_shift = (idx % 4) * 2;
+                let b_val = (self.data[byte_idx] >> bit_shift) & 0b11;
+                unpacked[j] = Bit2Val::from_u8(b_val).to_f32();
+            }
+
+            let w_reg1 = vld1q_f32(unpacked.as_ptr());
+            let w_reg2 = vld1q_f32(unpacked.as_ptr().add(4));
+            let i_reg1 = vld1q_f32(input.as_ptr().add(base_idx));
+            let i_reg2 = vld1q_f32(input.as_ptr().add(base_idx + 4));
+
+            sum_vec = vfmaq_f32(sum_vec, w_reg1, i_reg1);
+            sum_vec = vfmaq_f32(sum_vec, w_reg2, i_reg2);
+        }
+
+        let mut total_sum = vaddvq_f32(sum_vec);
+        for idx in base_len..self.len() {
+            let byte_idx = idx / 4;
+            let bit_shift = (idx % 4) * 2;
+            let b_val = (self.data[byte_idx] >> bit_shift) & 0b11;
+            let weight = Bit2Val::from_u8(b_val).to_f32();
+            total_sum += weight * input[idx];
+        }
+
+        total_sum * self.scale
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_f32_avx2(&self, input: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    // SAFETY: Caller verified `is_x86_feature_detected!("avx2")` and `self.len == input.len`.
+    // Every `i` in `0..chunks` reads 8 valid `f32` elements from `unpacked` and `input`, and
+    // `temp` is an 8-element stack buffer aligned for `_mm256_storeu_ps`.
+    unsafe {
+        let mut sum_vec = _mm256_setzero_ps();
+        let chunks = self.len / 8;
+
+        for i in 0..chunks {
+            let base_idx = i * 8;
+            let mut unpacked = [0.0f32; 8];
+
+            for j in 0..8 {
+                let idx = base_idx + j;
+                let byte_idx = idx / 4;
+                let bit_shift = (idx % 4) * 2;
+                let b_val = (self.data[byte_idx] >> bit_shift) & 0b11;
+                unpacked[j] = Bit2Val::from_u8(b_val).to_f32();
+            }
+
+            let w_reg = _mm256_loadu_ps(unpacked.as_ptr());
+            let i_reg = _mm256_loadu_ps(input.as_ptr().add(base_idx));
+            let prod = _mm256_mul_ps(w_reg, i_reg);
+            sum_vec = _mm256_add_ps(sum_vec, prod);
+        }
+
+        let mut temp = [0.0f32; 8];
+        _mm256_storeu_ps(temp.as_mut_ptr(), sum_vec);
+        let mut total_sum: f32 = temp.iter().sum();
+
+        for idx in (chunks * 8)..self.len {
+            let byte_idx = idx / 4;
+            let bit_shift = (idx % 4) * 2;
+            let b_val = (self.data[byte_idx] >> bit_shift) & 0b11;
+            let weight = Bit2Val::from_u8(b_val).to_f32();
+            total_sum += weight * input[idx];
+        }
+
+        total_sum * self.scale
+    }
+}
 
 }
 

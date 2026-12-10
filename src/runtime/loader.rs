@@ -1,5 +1,5 @@
-use crate::error::{QuatError, Result};
-use crate::model::Bit2Linear;
+use crate::core::error::{QuatError, Result};
+use crate::quant::model::Bit2Linear;
 use memmap2::Mmap;
 use std::fs::File;
 use std::path::Path;
@@ -58,12 +58,12 @@ impl ModelLoader {
         out_features: usize,
         block_size: usize,
         clip_ratio: f32,
-    ) -> Result<(Vec<crate::array::BlockQuantizedArray>, usize)> {
+    ) -> Result<(Vec<crate::quant::array::BlockQuantizedArray>, usize)> {
         let mut rows = Vec::with_capacity(out_features);
         for _ in 0..out_features {
             let (row_f32, next_offset) = self.read_f32_vec(byte_offset, in_features)?;
             byte_offset = next_offset;
-            rows.push(crate::array::BlockQuantizedArray::from_f32_slice_calibrated(
+            rows.push(crate::quant::array::BlockQuantizedArray::from_f32_slice_calibrated(
                 &row_f32,
                 block_size,
                 clip_ratio,
@@ -77,36 +77,40 @@ impl ModelLoader {
 use safetensors::SafeTensors;
 
 pub struct SafeModelLoader {
-    safetensors: SafeTensors<'static>,
+    raw_bytes: Vec<u8>,
 }
 
 impl SafeModelLoader {
     pub fn load_from_file(path: &str) -> Result<Self> {
-        let buffer = std::fs::read(path).map_err(|_| QuatError::AllocationFailed)?;
-        // SAFETY: mmap or safe owning reference handling in production
-        let safetensors = SafeTensors::deserialize(Box::leak(buffer.into_boxed_slice()))
-            .map_err(|_| QuatError::AllocationFailed)?;
-        
-        Ok(Self { safetensors })
+        let raw_bytes = std::fs::read(path).map_err(|_| QuatError::AllocationFailed)?;
+        let _ = SafeTensors::deserialize(&raw_bytes).map_err(|_| QuatError::AllocationFailed)?;
+        Ok(Self { raw_bytes })
     }
 
     pub fn get_tensor_data(&self, tensor_name: &str) -> Result<&[u8]> {
-        let tensor = self.safetensors.tensor(tensor_name)
+        // SAFETY: `self.raw_bytes` was validated with `SafeTensors::deserialize` on load
+        // and stays owned by `self` while the returned `&[u8]` slice is borrowed.
+        let tensors = unsafe {
+            SafeTensors::deserialize(&self.raw_bytes).map_err(|_| QuatError::InvalidPointer)?
+        };
+        let tensor = tensors
+            .tensor(tensor_name)
             .map_err(|_| QuatError::InvalidPointer)?;
         Ok(tensor.data())
     }
 
     pub fn convert_and_load_linear_layer(
-        &self, 
-        tensor_name: &str, 
-        in_features: usize, 
-        out_features: usize
-    ) -> Result<Vec<crate::array::Bit2Array>> {
-        // Fetch raw tensor data from safetensors via your existing loader methods
+        &self,
+        tensor_name: &str,
+        in_features: usize,
+        out_features: usize,
+    ) -> Result<Vec<crate::quant::array::Bit2Array>> {
         let raw_data = self.get_tensor_data(tensor_name)?;
-        
-        // Ensure the byte length matches f32 matrix size (4 bytes per f32)
-        let expected_bytes = in_features * out_features * std::mem::size_of::<f32>();
+        let expected_bytes = in_features
+            .checked_mul(out_features)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or(QuatError::AllocationFailed)?;
+
         if raw_data.len() != expected_bytes {
             return Err(QuatError::DimensionMismatch {
                 expected: expected_bytes,
@@ -114,31 +118,22 @@ impl SafeModelLoader {
             });
         }
 
-        // Reinterpret raw bytes safely into an f32 slice
-        // SAFETY: `raw_data.len()` was verified to equal `in_features * out_features * size_of::<f32>()`
-        // above; `raw_data` remains borrowed for the lifetime of `f32_weights` and is not mutated while read.
-        let f32_weights: &[f32] = unsafe {
-            std::slice::from_raw_parts(
-                raw_data.as_ptr() as *const f32,
-                in_features * out_features,
-            )
-        };
+        let mut f32_weights = Vec::with_capacity(in_features * out_features);
+        for chunk in raw_data.chunks_exact(4) {
+            f32_weights.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
 
-        // Create 2-bit quaternary arrays for each output row
         let mut bit2_rows = Vec::with_capacity(out_features);
         for row in 0..out_features {
             let start = row * in_features;
             let end = start + in_features;
-            let row_slice = &f32_weights[start..end];
-
-            // Uses your existing Bit2Array quantization from array.rs
-            let bit2_array = crate::array::Bit2Array::from_f32_slice(row_slice);
+            let bit2_array =
+                crate::quant::array::Bit2Array::from_f32_slice(&f32_weights[start..end]);
             bit2_rows.push(bit2_array);
         }
 
         Ok(bit2_rows)
     }
-
 }
 
 /// Owns the raw SafeTensors byte buffer so no memory is leaked via `Box::leak`.
@@ -179,7 +174,7 @@ impl OwnedSafeModelLoader {
         out_features: usize,
         block_size: usize,
         clip_ratio: f32,
-    ) -> Result<Vec<crate::array::BlockQuantizedArray>> {
+    ) -> Result<Vec<crate::quant::array::BlockQuantizedArray>> {
         let expected_len = in_features
             .checked_mul(out_features)
             .ok_or(QuatError::AllocationFailed)?;
@@ -195,7 +190,7 @@ impl OwnedSafeModelLoader {
         for row in 0..out_features {
             let start = row * in_features;
             let end = start + in_features;
-            rows.push(crate::array::BlockQuantizedArray::from_f32_slice_calibrated(
+            rows.push(crate::quant::array::BlockQuantizedArray::from_f32_slice_calibrated(
                 &weights[start..end],
                 block_size,
                 clip_ratio,
@@ -204,3 +199,4 @@ impl OwnedSafeModelLoader {
         Ok(rows)
     }
 }
+

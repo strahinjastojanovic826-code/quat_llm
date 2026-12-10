@@ -1,4 +1,4 @@
-use crate::error::{QuatError, Result};
+use crate::core::error::{QuatError, Result};
 
 pub fn softmax(logits: &mut [f32]) -> Result<()> {
     if logits.is_empty() {

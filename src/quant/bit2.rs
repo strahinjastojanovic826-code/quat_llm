@@ -1,4 +1,4 @@
-use crate::QuatError;
+use crate::core::error::QuatError;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,7 +148,7 @@ impl BlockQuantizedArray {
     }
 
     /// Group-wise dot product using per-block scales
-    pub fn dot(&self, input: &[f32]) -> crate::error::Result<f32> {
+    pub fn dot(&self, input: &[f32]) -> crate::core::error::Result<f32> {
         if self.len != input.len() {
             return Err(QuatError::DimensionMismatch {
                 expected: self.len,
